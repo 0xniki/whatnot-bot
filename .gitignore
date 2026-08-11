@@ -1,0 +1,8 @@
+/whatnot-bot
+/probe
+/scanner
+*.db
+*.db-shm
+*.db-wal
+frames.jsonl
+.env
