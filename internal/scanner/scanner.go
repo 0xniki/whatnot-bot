@@ -41,7 +41,15 @@ type Scanner struct {
 	giveaways map[string]string // streamID -> active product ID
 	chat      map[string]*ringBuffer
 	active    map[string]*activeGiveaway
-	promoted  map[string]bool
+
+	// authDetails holds the last giveaway_started seen per stream: the real
+	// prize name and restriction type, which beat anything inferred from chat.
+	authDetails map[string]whatnot.GiveawayStarted
+
+	// authSession is the credential session shared by the auth pool and by startup
+	// validation.
+	authSession *whatnot.AuthSession
+	promoted    map[string]bool
 }
 
 // activeGiveaway tracks one in-flight giveaway between start and end.
@@ -58,17 +66,28 @@ type activeGiveaway struct {
 
 func New(cfg *config.Config, st *store.Store, n *notify.Notifier, log *slog.Logger) *Scanner {
 	s := &Scanner{
-		cfg:       cfg,
-		gql:       whatnot.NewClient(),
-		store:     st,
-		priors:    model.NewPriors(st),
-		notifier:  n,
-		log:       log,
-		streams:   make(map[string]whatnot.LiveStream),
-		giveaways: make(map[string]string),
-		chat:      make(map[string]*ringBuffer),
-		active:    make(map[string]*activeGiveaway),
-		promoted:  make(map[string]bool),
+		cfg:         cfg,
+		gql:         whatnot.NewClient(),
+		store:       st,
+		priors:      model.NewPriors(st),
+		notifier:    n,
+		log:         log,
+		streams:     make(map[string]whatnot.LiveStream),
+		giveaways:   make(map[string]string),
+		chat:        make(map[string]*ringBuffer),
+		active:      make(map[string]*activeGiveaway),
+		authDetails: make(map[string]whatnot.GiveawayStarted),
+		promoted:    make(map[string]bool),
+	}
+
+	var auth *whatnot.AuthSession
+	if cfg.Cookie != "" {
+		a, err := whatnot.NewAuthSession(cfg.Cookie, cfg.StatePath, log)
+		if err != nil {
+			log.Error("WHATNOT_COOKIE unusable", "err", err)
+		} else {
+			auth = a
+		}
 	}
 
 	s.anon = whatnot.NewPool(whatnot.PoolOptions{
@@ -79,18 +98,27 @@ func New(cfg *config.Config, st *store.Store, n *notify.Notifier, log *slog.Logg
 		Handler:       s.handleAnon,
 	})
 
-	if cfg.SessionToken != "" {
+	if auth != nil || cfg.SessionToken != "" {
 		s.auth = whatnot.NewPool(whatnot.PoolOptions{
 			ClientVersion: cfg.ClientVersion,
+			Service:       whatnot.ServiceLive,
+			Auth:          auth,
 			Token:         cfg.SessionToken,
 			MaxPerSocket:  cfg.MaxAuthListeners,
+			TopicPrefix:   whatnot.TopicAuction,
 			Events:        whatnot.GiveawayEvents,
 			Logger:        log,
 			Handler:       s.handleAuth,
 		})
 	}
+	s.authSession = auth
 	return s
 }
+
+// Auth exposes the session so callers can validate credentials at startup
+// without constructing a second one: two sessions would refresh independently
+// and rotate each other's refresh token out from under themselves.
+func (s *Scanner) Auth() *whatnot.AuthSession { return s.authSession }
 
 func (s *Scanner) Close() {
 	s.anon.Close()
@@ -99,11 +127,18 @@ func (s *Scanner) Close() {
 	}
 }
 
+// authConfirmWindow is how long to wait for the first auth-gated event before
+// concluding the session token is not working. Giveaways are frequent enough
+// across a full watch pool that silence this long means the token, not a quiet
+// market.
+const authConfirmWindow = 10 * time.Minute
+
 // Run drives the discovery loop until ctx is cancelled.
 func (s *Scanner) Run(ctx context.Context) error {
 	if err := s.discover(ctx); err != nil {
 		s.log.Error("initial discovery failed", "err", err)
 	}
+	go s.watchAuth(ctx)
 
 	t := time.NewTicker(s.cfg.DiscoveryInterval)
 	defer t.Stop()
@@ -114,6 +149,40 @@ func (s *Scanner) Run(ctx context.Context) error {
 		case <-t.C:
 			if err := s.discover(ctx); err != nil {
 				s.log.Error("discovery failed", "err", err)
+			}
+		}
+	}
+}
+
+// watchAuth reports whether the session token was actually accepted. A
+// rejected or expired token still connects and still receives anonymous
+// events, so without this the scanner would claim to be authenticated while
+// silently missing every giveaway_* event.
+func (s *Scanner) watchAuth(ctx context.Context) {
+	if s.auth == nil {
+		return
+	}
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	deadline := time.Now().Add(authConfirmWindow)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if s.auth.AuthDenied() {
+				s.log.Error("session token rejected: auction topic joins refused as unauthorized; " +
+					"running effectively anonymous (tokens expire in ~5 minutes)")
+				return
+			}
+			if s.auth.AuthConfirmed() {
+				s.log.Info("session token accepted: auth-gated giveaway events are arriving")
+				return
+			}
+			if time.Now().After(deadline) {
+				s.log.Warn("no auth-gated event in "+authConfirmWindow.String()+"; session token is likely rejected or expired, running effectively anonymous",
+					"watching", len(s.auth.Watching()))
+				return
 			}
 		}
 	}
@@ -315,9 +384,19 @@ func (s *Scanner) handleAuth(streamID, event string, payload any) {
 		go s.onExactEntrants(streamID, count)
 
 	case whatnot.EventGiveawayStarted:
-		// Payload shape is unverified, so log it once at info level: the first
-		// real observation is what lets the struct tags be corrected.
-		s.log.Info("giveaway_started payload", "stream", streamID, "raw", truncate(string(raw), 500))
+		g, ok := whatnot.ParseGiveawayStarted(raw)
+		if !ok {
+			s.log.Warn("unrecognised giveaway_started payload", "stream", streamID, "raw", truncate(string(raw), 300))
+			return
+		}
+		s.mu.Lock()
+		s.authDetails[streamID] = g
+		s.mu.Unlock()
+		s.log.Info("giveaway details",
+			"stream", streamID, "prize", g.PrizeText(), "type", g.Type(), "entrants", g.Giveaway.EntryCount)
+		if c := g.Giveaway.EntryCount; c > 0 {
+			go s.onExactEntrants(streamID, c)
+		}
 
 	case whatnot.EventGiveawayWon, whatnot.EventGiveawayEndedNoWinner:
 		go s.onGiveawayEnd(streamID, "", time.Now())
@@ -361,6 +440,23 @@ func (s *Scanner) onGiveawayStart(streamID, productID string, at time.Time) {
 	}
 
 	prizeValue, prizeSource, prizeText, prizeObserved := s.estimatePrize(ctx, st, chatLines)
+
+	// The authenticated event names the prize outright, which beats mining it
+	// out of chat. Its own text is also worth running through the extractor,
+	// since names like "$50 Gift Card" carry a value.
+	s.mu.Lock()
+	details, haveDetails := s.authDetails[streamID]
+	s.mu.Unlock()
+	giveawayType := ""
+	if haveDetails && details.ProductID() == productID {
+		giveawayType = details.Type()
+		if t := details.PrizeText(); t != "" {
+			prizeText = t
+			if v, _, ok := model.ExtractPrizeValue([]string{t, details.Product.Description}); ok {
+				prizeValue, prizeSource, prizeObserved = v, "giveaway_product", true
+			}
+		}
+	}
 	entryRate, err := s.priors.EntryRate(ctx, st.User.ID)
 	if err != nil {
 		entryRate = model.DefaultEntryRate
@@ -371,6 +467,7 @@ func (s *Scanner) onGiveawayStart(streamID, productID string, at time.Time) {
 		PrizeValue:    prizeValue,
 		PrizeSource:   prizeSource,
 		EntryRate:     entryRate,
+		GiveawayType:  giveawayType,
 		StartedAt:     at,
 		Now:           time.Now(),
 	})
@@ -407,6 +504,7 @@ func (s *Scanner) onGiveawayStart(streamID, productID string, at time.Time) {
 		PrizeValue:    res.PrizeValue,
 		PrizeSource:   res.PrizeSource,
 		PrizeText:     prizeText,
+		GiveawayType:  giveawayType,
 		EV:            res.EV,
 		Entrants:      res.Entrants,
 		EntrantsExact: res.EntrantsExact,
@@ -504,35 +602,47 @@ func (s *Scanner) onExactEntrants(streamID string, count int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	// Snapshot every field under the lock. Entry counts arrive several times a
+	// second per stream, so reading the struct through the pointer afterwards
+	// races with the write-back below.
 	s.mu.Lock()
 	ag := s.active[streamID]
-	s.mu.Unlock()
 	if ag == nil {
+		s.mu.Unlock()
 		return
 	}
+	rowID, viewers, startedAt := ag.RowID, ag.Viewers, ag.StartedAt
+	alert := ag.Alert
+	s.mu.Unlock()
 
-	if err := s.store.UpdateGiveawayEntrants(ctx, ag.RowID, count); err != nil {
+	if err := s.store.UpdateGiveawayEntrants(ctx, rowID, count); err != nil {
 		s.log.Warn("update entrants failed", "err", err)
 	}
 
 	res := model.Score(model.Input{
-		ActiveViewers: ag.Viewers,
-		PrizeValue:    ag.Alert.PrizeValue,
-		PrizeSource:   ag.Alert.PrizeSource,
+		ActiveViewers: viewers,
+		PrizeValue:    alert.PrizeValue,
+		PrizeSource:   alert.PrizeSource,
+		GiveawayType:  alert.GiveawayType,
 		ExactEntrants: &count,
-		StartedAt:     ag.StartedAt,
+		StartedAt:     startedAt,
 		Now:           time.Now(),
 	})
 
-	alert := ag.Alert
 	alert.EV = res.EV
 	alert.Entrants = res.Entrants
 	alert.EntrantsExact = true
 	alert.Age = res.Age
 
 	s.mu.Lock()
-	ag.Alert = alert
-	notified, msgID := ag.Notified, ag.MessageID
+	// The giveaway may have ended while scoring; do not resurrect it.
+	current := s.active[streamID]
+	if current == nil || current != ag {
+		s.mu.Unlock()
+		return
+	}
+	current.Alert = alert
+	notified, msgID := current.Notified, current.MessageID
 	s.mu.Unlock()
 
 	if !notified {
@@ -549,7 +659,14 @@ func (s *Scanner) onGiveawayEnd(streamID, productID string, at time.Time) {
 
 	s.mu.Lock()
 	ag := s.active[streamID]
+	// Read the row id here: once unlocked, another goroutine may be writing
+	// this struct.
+	var rowID int64
+	if ag != nil {
+		rowID = ag.RowID
+	}
 	delete(s.active, streamID)
+	delete(s.authDetails, streamID)
 	wasPromoted := s.promoted[streamID]
 	delete(s.promoted, streamID)
 	s.mu.Unlock()
@@ -560,7 +677,7 @@ func (s *Scanner) onGiveawayEnd(streamID, productID string, at time.Time) {
 	if ag == nil {
 		return
 	}
-	if err := s.store.RecordGiveawayEnd(ctx, ag.RowID, at); err != nil {
+	if err := s.store.RecordGiveawayEnd(ctx, rowID, at); err != nil {
 		s.log.Warn("record giveaway end failed", "err", err)
 	}
 }

@@ -102,53 +102,72 @@ func (n *Notifier) Run(ctx context.Context) {
 
 func (n *Notifier) registerCommands() {
 	n.b.RegisterHandler(bot.HandlerTypeMessageText, "/threshold", bot.MatchTypePrefix,
-		func(ctx context.Context, b *bot.Bot, update *models.Update) {
-			if update.Message == nil {
-				return
-			}
-			fields := strings.Fields(update.Message.Text)
+		n.guard(func(ctx context.Context, msg *models.Message) {
+			fields := strings.Fields(msg.Text)
 			if len(fields) < 2 {
-				n.reply(ctx, update.Message.Chat.ID, fmt.Sprintf("EV threshold is $%.2f", n.Threshold()))
+				n.reply(ctx, msg.Chat.ID, fmt.Sprintf("EV threshold is $%.2f", n.Threshold()))
 				return
 			}
 			var v float64
 			if _, err := fmt.Sscanf(fields[1], "%f", &v); err != nil || v < 0 {
-				n.reply(ctx, update.Message.Chat.ID, "usage: /threshold 0.75")
+				n.reply(ctx, msg.Chat.ID, "usage: /threshold 0.75")
 				return
 			}
 			n.mu.Lock()
 			n.threshold = v
 			n.mu.Unlock()
-			n.reply(ctx, update.Message.Chat.ID, fmt.Sprintf("EV threshold set to $%.2f", v))
-		})
+			n.reply(ctx, msg.Chat.ID, fmt.Sprintf("EV threshold set to $%.2f", v))
+		}))
 
 	n.b.RegisterHandler(bot.HandlerTypeMessageText, "/mute", bot.MatchTypePrefix,
-		func(ctx context.Context, b *bot.Bot, update *models.Update) {
-			if update.Message == nil {
-				return
-			}
+		n.guard(func(ctx context.Context, msg *models.Message) {
 			mins := 60
-			if fields := strings.Fields(update.Message.Text); len(fields) > 1 {
+			if fields := strings.Fields(msg.Text); len(fields) > 1 {
 				fmt.Sscanf(fields[1], "%d", &mins)
 			}
 			n.mu.Lock()
 			n.mutedUntil = time.Now().Add(time.Duration(mins) * time.Minute)
 			until := n.mutedUntil
 			n.mu.Unlock()
-			n.reply(ctx, update.Message.Chat.ID,
+			n.reply(ctx, msg.Chat.ID,
 				fmt.Sprintf("Muted for %d min (until %s)", mins, until.Format("15:04")))
-		})
+		}))
 
 	n.b.RegisterHandler(bot.HandlerTypeMessageText, "/unmute", bot.MatchTypePrefix,
-		func(ctx context.Context, b *bot.Bot, update *models.Update) {
-			if update.Message == nil {
-				return
-			}
+		n.guard(func(ctx context.Context, msg *models.Message) {
 			n.mu.Lock()
 			n.mutedUntil = time.Time{}
 			n.mu.Unlock()
-			n.reply(ctx, update.Message.Chat.ID, "Unmuted")
-		})
+			n.reply(ctx, msg.Chat.ID, "Unmuted")
+		}))
+}
+
+// guard restricts a command to the configured alert chat. The commands mutate
+// global scanner state, so anyone who finds the bot could otherwise silence
+// alerts. Rejected chats are logged with their ID, which doubles as the way to
+// discover a new chat or group ID: message the running bot from it and read
+// the log line.
+func (n *Notifier) guard(h func(ctx context.Context, msg *models.Message)) bot.HandlerFunc {
+	return func(ctx context.Context, b *bot.Bot, update *models.Update) {
+		msg := update.Message
+		if msg == nil {
+			return
+		}
+		if msg.Chat.ID != n.chatID {
+			// From is nil on channel posts.
+			var from string
+			if msg.From != nil {
+				from = msg.From.Username
+			}
+			n.log.Warn("ignoring command from unauthorized chat",
+				"chat_id", msg.Chat.ID,
+				"chat_type", msg.Chat.Type,
+				"from", from,
+				"text", msg.Text)
+			return
+		}
+		h(ctx, msg)
+	}
 }
 
 func (n *Notifier) reply(ctx context.Context, chatID int64, text string) {

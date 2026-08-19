@@ -6,17 +6,23 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nshafer/phx"
 )
 
 const (
-	// Base socket path WITHOUT the trailing /websocket: the phx transport
-	// appends that segment itself. Including it yields /socket/websocket/websocket
-	// and a "bad handshake".
-	liveSocketURL = "wss://www.whatnot.com/services/live/socket"
+	// DefaultClientVersion mirrors the web app's build stamp, sent on every
+	// socket connect. Not validated today, but cheap to keep current.
+	DefaultClientVersion = "20260819-0059"
+
+	// Socket path WITHOUT the trailing /websocket: the phx transport appends
+	// that segment itself. Including it yields /socket/websocket/websocket and
+	// a "bad handshake".
+	socketURLFormat = "wss://www.whatnot.com/services/%s/socket"
 
 	socketOpenTimeout = 15 * time.Second
 
@@ -36,9 +42,19 @@ type PoolOptions struct {
 	// ClientVersion mirrors the web app's build stamp.
 	ClientVersion string
 
-	// Token is a Whatnot session token. Empty means anonymous, which still
-	// receives livestream_update (and therefore giveaway detection) but not
-	// the giveaway_* events.
+	// Service selects the socket endpoint: ServiceLive for chat topics,
+	// ServiceAuction for the giveaway lifecycle. Defaults to ServiceLive.
+	Service string
+
+	// Auth mints socket sessions, renewing the access token as needed. When
+	// set, the pool mints fresh credentials before every dial, which is the
+	// only way to stay authenticated: every token in the chain below the
+	// refresh token expires in about five minutes.
+	Auth *AuthSession
+
+	// Token is a pre-minted sessionExtensionToken, used only when Cookie is
+	// empty. It expires within minutes of being issued, so it is useful for
+	// one-shot diagnostics rather than for running the scanner.
 	Token string
 
 	// MaxPerSocket caps channels per websocket. 30 was verified clean; 50 is
@@ -48,8 +64,16 @@ type PoolOptions struct {
 	// Events to bind on every channel.
 	Events []string
 
+	// TopicPrefix selects which Phoenix topic to join per stream. Defaults to
+	// TopicChat. The giveaway_* events are published on TopicAuction instead,
+	// which rejects unauthenticated joins outright.
+	TopicPrefix string
+
 	Handler Handler
 	Logger  *slog.Logger
+
+	// HTTPClient is used for session minting. Defaults to a 15s client.
+	HTTPClient *http.Client
 }
 
 // Pool multiplexes many chat:<uuid> channels across as few websockets as
@@ -59,10 +83,47 @@ type Pool struct {
 
 	mu          sync.Mutex
 	sockets     []*phx.Socket
+	states      []*socketState
 	counts      []int
 	channels    map[string]*joinedChannel
 	closed      bool
 	dialBlocked time.Time
+
+	// Both are written from phx callback goroutines.
+	authSeen   atomic.Bool // an auth-gated event arrived
+	authDenied atomic.Bool // a join was refused as unauthorized
+}
+
+// isAuthRefusal recognises a join rejection caused by credentials rather than
+// by a bad topic or a transient error.
+func isAuthRefusal(resp string) bool {
+	r := strings.ToLower(resp)
+	for _, marker := range []string{"unauthorized", "not authorized", "forbidden", "code:403"} {
+		if strings.Contains(r, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// socketState holds the credentials of one socket's most recent dial. Each
+// socket mints its own, and a reconnect replaces them, so channels must read
+// the current value at (re)join time rather than capturing it once.
+type socketState struct {
+	mu    sync.Mutex
+	token string
+}
+
+func (s *socketState) set(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.token = token
+}
+
+func (s *socketState) get() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.token
 }
 
 // joinedChannel remembers which socket hosts a channel so Leave frees the
@@ -77,10 +138,19 @@ func NewPool(opts PoolOptions) *Pool {
 		opts.MaxPerSocket = 50
 	}
 	if opts.ClientVersion == "" {
-		opts.ClientVersion = "20260811-0026"
+		opts.ClientVersion = DefaultClientVersion
 	}
 	if len(opts.Events) == 0 {
 		opts.Events = AnonymousEvents
+	}
+	if opts.TopicPrefix == "" {
+		opts.TopicPrefix = TopicChat
+	}
+	if opts.Service == "" {
+		opts.Service = ServiceLive
+	}
+	if opts.HTTPClient == nil {
+		opts.HTTPClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -88,26 +158,89 @@ func NewPool(opts PoolOptions) *Pool {
 	return &Pool{opts: opts, channels: make(map[string]*joinedChannel)}
 }
 
-// Authenticated reports whether this pool carries a session token.
-func (p *Pool) Authenticated() bool { return p.opts.Token != "" }
+// HasCredentials reports whether this pool was configured with a cookie or a
+// token. It says nothing about whether the server accepted them — see
+// AuthConfirmed and AuthDenied.
+func (p *Pool) HasCredentials() bool { return p.opts.Auth != nil || p.opts.Token != "" }
 
-func (p *Pool) endpoint() *url.URL {
-	u, _ := url.Parse(liveSocketURL)
+// AuthConfirmed reports whether an auth-gated event has actually arrived. A
+// rejected or expired token still yields a working anonymous socket, so this
+// is the only honest signal that authentication took: a token that the server
+// ignores looks identical to a good one until a giveaway_* event fails to
+// show up.
+func (p *Pool) AuthConfirmed() bool { return p.authSeen.Load() }
+
+// AuthDenied reports whether the server refused a join as unauthorized. This
+// is a positive signal of failure, available within seconds of the first join
+// rather than after waiting for events that will never arrive.
+func (p *Pool) AuthDenied() bool { return p.authDenied.Load() }
+
+// endpoint builds a handshake URL, minting a fresh session when a cookie is
+// configured. Minting happens per dial rather than once at startup because the
+// token's lifetime is measured in minutes.
+func (p *Pool) endpoint(ctx context.Context, st *socketState) (*url.URL, error) {
+	u, _ := url.Parse(fmt.Sprintf(socketURLFormat, p.opts.Service))
 	q := u.Query()
 	q.Set("client_layer", "nextjs")
 	q.Set("client_type", "web")
 	q.Set("client_version", p.opts.ClientVersion)
-	// The web client always sends token, empty when logged out.
-	q.Set("token", p.opts.Token)
+	q.Set("vsn", "2.0.0")
+
+	switch {
+	case p.opts.Auth != nil:
+		sess, err := p.opts.Auth.Mint(ctx, p.opts.Service)
+		if err != nil {
+			return nil, err
+		}
+		if !sess.Authenticated() {
+			// A guest session mints successfully and then fails at join time,
+			// so name the cause here rather than at the symptom.
+			p.opts.Logger.Error("minted a GUEST session: the cookie is missing, expired, or not signed in",
+				"service", p.opts.Service)
+		}
+		q.Set("sessionExtensionToken", sess.Token)
+		if sess.CSRF != "" {
+			q.Set("_csrf_token", sess.CSRF)
+		}
+		st.set(sess.Token)
+	case p.opts.Token != "":
+		q.Set("sessionExtensionToken", p.opts.Token)
+		st.set(p.opts.Token)
+	}
+
 	u.RawQuery = q.Encode()
-	return u
+	return u, nil
 }
 
 // newSocket dials a fresh websocket and waits for it to open.
-func (p *Pool) newSocket(ctx context.Context) (*phx.Socket, error) {
-	socket := phx.NewSocket(p.endpoint())
+func (p *Pool) newSocket(ctx context.Context) (*phx.Socket, *socketState, error) {
+	st := &socketState{}
+	endpoint, err := p.endpoint(ctx, st)
+	if err != nil {
+		return nil, nil, err
+	}
+	socket := phx.NewSocket(endpoint)
 	socket.Logger = phx.NewNoopLogger()
 	socket.HeartbeatInterval = 25 * time.Second
+
+	// Credentials live about five minutes, and the server closes sockets
+	// routinely, so every reconnect needs freshly minted ones. Without this
+	// the library replays the original URL and silently reconnects
+	// unauthenticated, which shows up as giveaway events simply stopping.
+	socket.EndPointFunc = func() (*url.URL, http.Header, error) {
+		u, err := p.endpoint(context.Background(), st)
+		if err != nil {
+			return nil, nil, err
+		}
+		header := http.Header{
+			"Origin":     {"https://www.whatnot.com"},
+			"User-Agent": {defaultUserAgent},
+		}
+		if p.opts.Auth != nil {
+			header.Set("Cookie", p.opts.Auth.CookieHeader())
+		}
+		return u, header, nil
+	}
 
 	// Phoenix enforces check_origin on websocket upgrades: a handshake with no
 	// Origin is rejected outright ("bad handshake"). The browser sets this
@@ -116,27 +249,32 @@ func (p *Pool) newSocket(ctx context.Context) (*phx.Socket, error) {
 		"Origin":     {"https://www.whatnot.com"},
 		"User-Agent": {defaultUserAgent},
 	}
+	// The auction service authenticates the upgrade itself, not just the
+	// session mint, so the browser's cookies have to ride along.
+	if p.opts.Auth != nil {
+		socket.RequestHeader.Set("Cookie", p.opts.Auth.CookieHeader())
+	}
 
 	opened := make(chan struct{})
 	var once sync.Once
 	socket.OnOpen(func() { once.Do(func() { close(opened) }) })
 	socket.OnError(func(err error) {
-		p.opts.Logger.Warn("socket error", "err", err, "authenticated", p.Authenticated())
+		p.opts.Logger.Warn("socket error", "err", err, "service", p.opts.Service)
 	})
 
 	if err := socket.Connect(); err != nil {
-		return nil, fmt.Errorf("connect: %w", err)
+		return nil, nil, fmt.Errorf("connect: %w", err)
 	}
 
 	select {
 	case <-opened:
-		return socket, nil
+		return socket, st, nil
 	case <-ctx.Done():
 		_ = socket.Disconnect()
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	case <-time.After(socketOpenTimeout):
 		_ = socket.Disconnect()
-		return nil, fmt.Errorf("timed out waiting for socket open")
+		return nil, nil, fmt.Errorf("timed out waiting for socket open")
 	}
 }
 
@@ -151,12 +289,13 @@ func (p *Pool) socketWithCapacity(ctx context.Context) (*phx.Socket, int, error)
 	if time.Now().Before(p.dialBlocked) {
 		return nil, 0, fmt.Errorf("socket dialing in cooldown after recent failure")
 	}
-	s, err := p.newSocket(ctx)
+	s, st, err := p.newSocket(ctx)
 	if err != nil {
 		p.dialBlocked = time.Now().Add(dialFailureCooldown)
 		return nil, 0, err
 	}
 	p.sockets = append(p.sockets, s)
+	p.states = append(p.states, st)
 	p.counts = append(p.counts, 0)
 	return s, len(p.sockets) - 1, nil
 }
@@ -177,11 +316,14 @@ func (p *Pool) Join(ctx context.Context, streamID string) error {
 		return err
 	}
 
-	topic := "chat:" + streamID
+	topic := p.opts.TopicPrefix + streamID
 	ch := socket.Channel(topic, nil)
 	for _, ev := range p.opts.Events {
 		event := ev
 		ch.On(event, func(payload any) {
+			if IsAuthGated(event) {
+				p.authSeen.Store(true)
+			}
 			p.opts.Handler(streamID, event, payload)
 		})
 	}
@@ -190,7 +332,31 @@ func (p *Pool) Join(ctx context.Context, streamID string) error {
 	if err != nil {
 		return fmt.Errorf("join %s: %w", topic, err)
 	}
+	// OnJoin fires on rejoins too, which matters: the server closes sockets
+	// routinely, and a channel that rejoins without re-presenting the token is
+	// silently unauthenticated.
+	state := p.states[idx]
+	ch.OnJoin(func(any) {
+		token := state.get()
+		if token == "" {
+			return
+		}
+		if _, err := ch.Push(EventExtendSession, map[string]string{"sessionExtensionToken": token}); err != nil {
+			p.opts.Logger.Warn("extend_session failed", "stream", streamID, "err", err)
+		}
+	})
 	join.Receive("error", func(resp any) {
+		// Refusals are worded differently per service — the live socket says
+		// "unauthorized, user is a guest", the auction socket returns 403
+		// FORBIDDEN "not authorized" — but either is a definitive answer about
+		// authentication, unlike waiting for events that never come.
+		if isAuthRefusal(fmt.Sprint(resp)) {
+			if p.authDenied.CompareAndSwap(false, true) {
+				p.opts.Logger.Error("channel join unauthorized: session token absent, expired, or rejected",
+					"topic", topic, "resp", resp)
+			}
+			return
+		}
 		p.opts.Logger.Warn("channel join rejected", "stream", streamID, "resp", resp)
 	})
 

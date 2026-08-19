@@ -86,23 +86,95 @@ go run ./cmd/scanner
 
 ## Configuration
 
-All via environment variables.
+All via environment variables. On startup both commands load `.env` from the working
+directory if it is present; copy `.env.example` to `.env` and fill it in. Real
+environment variables win over the file, so `WHATNOT_EV_THRESHOLD=2 go run ./cmd/scanner`
+still overrides it, and `ENV_FILE=/path/to/other.env` points at a different file.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `WHATNOT_CATEGORIES` | `sports_cards` | comma-separated slugs or numeric tag IDs |
+| `WHATNOT_CATEGORIES` | `football_cards` | comma-separated slugs or numeric tag IDs |
 | `WHATNOT_WATCH_POOL` | `150` | streams held open on the socket pool |
 | `WHATNOT_CHANNELS_PER_SOCKET` | `50` | channels before opening another socket |
 | `WHATNOT_DISCOVERY_INTERVAL` | `90s` | feed refresh cadence |
 | `WHATNOT_EV_THRESHOLD` | `0.50` | minimum EV in dollars to alert |
 | `WHATNOT_MAX_GIVEAWAY_AGE` | `90s` | suppress alerts you can't reach in time |
 | `WHATNOT_ALERT_COOLDOWN` | `60s` | global gap between alerts |
-| `WHATNOT_SESSION_TOKEN` | — | optional; enables exact entrant counts |
+| `WHATNOT_COOKIE` | — | signed-in Cookie header; enables giveaway events (see below) |
+| `WHATNOT_SESSION_TOKEN` | — | pre-minted token, diagnostics only; expires in ~5 min |
 | `WHATNOT_MAX_AUTH_LISTENERS` | `5` | cap on authenticated channels |
 | `WHATNOT_DB` | `whatnot.db` | SQLite path |
+| `WHATNOT_STATE` | `whatnot-session.json` | persisted auth cookies (rotated refresh token) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | — | required unless `--dry-run` |
 
-Telegram commands: `/threshold 0.75`, `/mute 30`, `/unmute`.
+Telegram commands: `/threshold 0.75`, `/mute 30`, `/unmute`. They are accepted only from
+`TELEGRAM_CHAT_ID`; commands from any other chat are ignored and logged with their chat ID,
+which is also the easiest way to discover a new group's ID.
+
+### Authentication
+
+Two Phoenix **services**, both keyed by livestream ID, with three topics between them:
+
+| Service | Socket | Topic | Carries | Auth |
+|---|---|---|---|---|
+| live | `/services/live/socket` | `chat:<id>` | chat, `livestream_update` | anonymous |
+| live | `/services/live/socket` | `auction:<id>` | the whole `giveaway_*` lifecycle | **required** |
+| auction | `/services/auction/socket` | `commerce:<id>` | bidding (`auction_started`/`_ended`) | required |
+
+The giveaway events are on the **live** service's `auction:` topic. The separate auction service
+carries bidding, not giveaways — joining `auction:<id>` there returns 403 FORBIDDEN.
+
+Authenticating a channel takes four things, and missing any one fails silently or with a bare 403:
+
+1. cookies on the websocket **upgrade** (not just on HTTP calls),
+2. a `sessionExtensionToken` minted per dial from `GET /services/<service>/socket/v3/session`,
+3. the `_csrf_token` returned alongside it,
+4. an `extend_session_v3` push on the channel **after** `phx_join` — the channel joins
+   unauthenticated and is upgraded by presenting the token.
+
+#### Credentials
+
+Whatnot nests three lifetimes:
+
+| Credential | Lifetime | Where it comes from |
+|---|---|---|
+| `__Secure-refresh-token` | 365 days, **rotated on every use** | the browser cookie you paste |
+| `__Secure-access-token` | 5 min | `POST /services/api/v2/refresh` |
+| `sessionExtensionToken` | 5 min | `GET /services/<service>/socket/v3/session` |
+
+Set `WHATNOT_COOKIE` to the full Cookie header from a signed-in whatnot.com request
+(DevTools -> Network -> any request -> Request Headers -> Cookie). The scanner renews the access
+token 60s before expiry and mints socket tokens per dial, so the short lifetimes are invisible.
+
+Because refreshing **rotates** the refresh token, the pasted cookie is single-use. Rotated cookies
+are persisted to `WHATNOT_STATE` (default `whatnot-session.json`, mode 0600, gitignored) and
+preferred on the next start. The consequence is that this process and your browser cannot share a
+login: whoever refreshes last holds the only live token. Use a separate Whatnot account for the
+bot, or expect to be signed out in the browser.
+
+The refresh call needs `Authorization: Cookie`, `Content-Type: application/json`, and a `{}` body;
+without them it answers 401 even with a valid token.
+
+`WHATNOT_SESSION_TOKEN` still accepts a pre-minted socket token for one-shot diagnostics.
+
+### Patched phx
+
+`go.mod` carries `replace github.com/nshafer/phx => ./third_party/phx`. Upstream v0.2.5 is the
+latest release and has three concurrency bugs this workload hits within minutes, plus no way to
+re-authenticate a reconnect:
+
+- `closeConn` checked `connIsSet()` and then dereferenced `w.conn` unlocked. A server-initiated
+  close nils it in between, and the nil dereference panics the whole process — it runs in the
+  library's own goroutine, so it cannot be recovered from.
+- The socket's callback and channel maps were written by the caller while the connection
+  goroutine iterated them.
+- `Push.Send` assigned `bindingRef` outside the mutex its own reply callback holds.
+
+The added `Socket.EndPointFunc` supplies a fresh URL and headers per dial. Without it, reconnects
+replay the original URL, whose credentials died minutes earlier, and the scanner silently drops to
+anonymous — visible only as giveaway events stopping.
+
+All patches are marked `PATCH:` in `third_party/phx/`.
 
 ## Estimating the two unknowns
 

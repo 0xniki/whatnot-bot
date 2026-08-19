@@ -20,3 +20,8 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+// Patched: fixes a nil-pointer race in closeConn that panicked the process on
+// server-initiated closes, and adds Socket.EndPointFunc so reconnects mint
+// fresh short-lived credentials instead of replaying an expired URL.
+replace github.com/nshafer/phx => ./third_party/phx

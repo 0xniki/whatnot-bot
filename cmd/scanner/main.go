@@ -14,14 +14,22 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/0xniki/whatnot-bot/internal/config"
 	"github.com/0xniki/whatnot-bot/internal/notify"
 	"github.com/0xniki/whatnot-bot/internal/scanner"
 	"github.com/0xniki/whatnot-bot/internal/store"
+	"github.com/0xniki/whatnot-bot/internal/whatnot"
 )
 
 func main() {
+	// Before flags: flag defaults and config.Load both read the environment.
+	if err := config.LoadEnvFile(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
 	var (
 		dryRun    = flag.Bool("dry-run", false, "log alerts instead of sending them to Telegram")
 		threshold = flag.Float64("threshold", 0, "minimum EV in dollars (overrides WHATNOT_EV_THRESHOLD)")
@@ -85,11 +93,35 @@ func run(dryRun bool, thresholdOverride float64, log *slog.Logger) error {
 		"watch_pool", cfg.WatchPoolSize,
 		"ev_threshold", cfg.EVThreshold,
 		"max_giveaway_age", cfg.MaxGiveawayAge,
-		"authenticated", cfg.SessionToken != "",
+		"cookie", cfg.Cookie != "",
 		"dry_run", cfg.DryRun,
 	)
-	if cfg.SessionToken == "" {
-		log.Info("no session token: prize details and exact entrant counts unavailable; EV uses estimates")
+	if cfg.Cookie == "" && cfg.SessionToken == "" {
+		log.Info("no credentials: prize details and exact entrant counts unavailable; EV uses estimates")
+	} else if a := s.Auth(); a != nil {
+		// Validate now rather than discovering at join time that the cookie
+		// only mints guest sessions.
+		sess, err := a.Mint(ctx, whatnot.ServiceLive)
+		switch {
+		case err != nil:
+			log.Error("could not mint a socket session from WHATNOT_COOKIE", "err", err)
+		case !sess.Authenticated():
+			log.Error("WHATNOT_COOKIE mints only a GUEST session: re-copy it from a signed-in browser")
+		default:
+			log.Info("cookie accepted: minting authenticated socket sessions",
+				"token_lifetime", time.Until(sess.ExpiresAt).Round(time.Second))
+		}
+	} else if exp, err := whatnot.TokenExpiry(cfg.SessionToken); err != nil {
+		log.Warn("could not read session token expiry", "err", err)
+	} else if left := time.Until(exp); left <= 0 {
+		// These tokens live minutes, not days, so a pasted one is usually
+		// already dead. An expired token still connects and still receives
+		// anonymous events, so say so now rather than letting it look like a
+		// quiet market.
+		log.Error("session token EXPIRED; running effectively anonymous",
+			"expired_at", exp.Format(time.RFC3339), "ago", (-left).Round(time.Second))
+	} else {
+		log.Info("session token valid", "expires_in", left.Round(time.Second))
 	}
 
 	if err := s.Run(ctx); err != nil && ctx.Err() == nil {

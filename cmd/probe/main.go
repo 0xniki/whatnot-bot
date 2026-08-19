@@ -24,19 +24,26 @@ import (
 )
 
 func main() {
+	// Before flags: --token defaults to WHATNOT_SESSION_TOKEN from the env.
+	if err := config.LoadEnvFile(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
 	var (
-		category = flag.String("category", "sports_cards", "category slug or numeric tag ID")
+		category = flag.String("category", "football_cards", "category slug or numeric tag ID")
 		limit    = flag.Int("limit", 30, "number of streams to watch")
 		dur      = flag.Duration("duration", 60*time.Second, "how long to listen")
 		record   = flag.String("record", "", "append observed frames to this JSONL file for replay tests")
-		token    = flag.String("token", os.Getenv("WHATNOT_SESSION_TOKEN"), "optional session token (enables giveaway_* events)")
+		token    = flag.String("token", os.Getenv("WHATNOT_SESSION_TOKEN"), "pre-minted session token (expires in minutes; prefer WHATNOT_COOKIE)")
+		cookie   = flag.String("cookie", os.Getenv("WHATNOT_COOKIE"), "signed-in whatnot.com Cookie header; mints socket sessions on demand")
 		verbose  = flag.Bool("v", false, "log every event as it arrives")
 	)
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	if err := run(*category, *limit, *dur, *record, *token, *verbose, logger); err != nil {
+	if err := run(*category, *limit, *dur, *record, *token, *cookie, *verbose, logger); err != nil {
 		logger.Error("probe failed", "err", err)
 		os.Exit(1)
 	}
@@ -49,7 +56,7 @@ type frame struct {
 	Payload  json.RawMessage `json:"payload"`
 }
 
-func run(category string, limit int, dur time.Duration, recordPath, token string, verbose bool, logger *slog.Logger) error {
+func run(category string, limit int, dur time.Duration, recordPath, token, cookie string, verbose bool, logger *slog.Logger) error {
 	cat, err := config.ParseCategory(category)
 	if err != nil {
 		return err
@@ -106,10 +113,9 @@ func run(category string, limit int, dur time.Duration, recordPath, token string
 		byID[s.ID] = s
 	}
 
+	// Anonymous events live on chat:, the giveaway lifecycle on auction:, so
+	// an authenticated probe needs a second pool rather than more bindings.
 	events := whatnot.AnonymousEvents
-	if token != "" {
-		events = append(append([]string{}, events...), whatnot.GiveawayEvents...)
-	}
 
 	pool := whatnot.NewPool(whatnot.PoolOptions{
 		ClientVersion: config.DefaultClientVersion,
@@ -182,9 +188,65 @@ func run(category string, limit int, dur time.Duration, recordPath, token string
 		joined++
 	}
 	sockets, chans := pool.Stats()
-	fmt.Printf("Joined %d/%d channels across %d socket(s), %d failed\n", joined, len(streams), sockets, failed)
+	fmt.Printf("Joined %d/%d chat channels across %d socket(s), %d failed\n", joined, len(streams), sockets, failed)
+
+	// The giveaway lifecycle is published on auction:<id>, which refuses guests.
+	var auth *whatnot.AuthSession
+	if cookie != "" {
+		a, err := whatnot.NewAuthSession(cookie, os.Getenv("WHATNOT_STATE"), logger)
+		if err != nil {
+			return fmt.Errorf("cookie: %w", err)
+		}
+		auth = a
+	}
+
+	var authPool *whatnot.Pool
+	if token != "" || auth != nil {
+		authPool = whatnot.NewPool(whatnot.PoolOptions{
+			ClientVersion: config.DefaultClientVersion,
+			Service:       whatnot.ServiceLive,
+			Auth:          auth,
+			Token:         token,
+			MaxPerSocket:  50,
+			TopicPrefix:   whatnot.TopicAuction,
+			Events:        whatnot.GiveawayEvents,
+			Logger:        logger,
+			Handler: func(streamID, event string, payload any) {
+				mu.Lock()
+				eventCounts[event]++
+				mu.Unlock()
+				raw, _ := json.Marshal(payload)
+				fmt.Printf("  [AUTH EVENT] %-32s %s %s\n", event, trunc(byID[streamID].User.Username, 18), trunc(string(raw), 300))
+			},
+		})
+		defer authPool.Close()
+		aJoined := 0
+		for _, s := range streams {
+			if err := authPool.Join(ctx, s.ID); err == nil {
+				aJoined++
+			}
+		}
+		fmt.Printf("Joined %d/%d auction channels\n", aJoined, len(streams))
+	}
+	if auth != nil {
+		if sess, err := auth.Mint(ctx, whatnot.ServiceLive); err != nil {
+			fmt.Println("WARNING: could not mint a session from the cookie:", err)
+		} else if !sess.Authenticated() {
+			fmt.Println("WARNING: cookie mints only a GUEST session; auction joins will be refused.")
+		} else {
+			fmt.Printf("Cookie accepted: minted an authenticated session (token lives %s).\n",
+				time.Until(sess.ExpiresAt).Round(time.Second))
+		}
+	}
 	if token != "" {
+		if exp, err := whatnot.TokenExpiry(token); err == nil && time.Until(exp) <= 0 {
+			fmt.Printf("WARNING: session token expired %s ago; it will behave as anonymous.\n",
+				time.Since(exp).Round(time.Second))
+		} else if err == nil {
+			fmt.Printf("Session token valid for another %s.\n", time.Until(exp).Round(time.Second))
+		}
 		fmt.Println("Session token supplied: listening for auth-gated giveaway_* events.")
+		fmt.Println("If none appear below, the token was not accepted.")
 	} else {
 		fmt.Println("Anonymous: giveaway detection via activeGiveawayLiveProductId transitions only.")
 	}
@@ -221,6 +283,16 @@ func run(category string, limit int, dur time.Duration, recordPath, token string
 		fmt.Printf("  %-20s %s  %s\n", byID[id].User.Username, prod, byID[id].URL())
 	}
 
+	if authPool != nil {
+		if authPool.AuthDenied() {
+			fmt.Println("\nAuth: REJECTED — auction joins refused as unauthorized (token absent, expired, or invalid).")
+		} else if authPool.AuthConfirmed() {
+			fmt.Println("\nAuth: session token ACCEPTED (auth-gated events received).")
+		} else {
+			fmt.Println("\nAuth: NO auth-gated event received. Either no giveaway ran in this window,")
+			fmt.Println("or the session token was rejected/expired. Re-run for longer to distinguish.")
+		}
+	}
 	if eventCounts[whatnot.EventLivestreamUpdate] == 0 {
 		fmt.Println("\nNOTE: no livestream_update received. Streams only emit it on state change,")
 		fmt.Println("so a quiet window is possible — but check the socket layer if this repeats.")

@@ -8,11 +8,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/0xniki/whatnot-bot/internal/whatnot"
 )
 
-// Whatnot's web client sends a build stamp on every socket connect. It is not
-// validated today, but it is cheap to keep current and to make overridable.
-const DefaultClientVersion = "20260811-0026"
+// DefaultClientVersion is re-exported from the transport package so the build
+// stamp has a single definition.
+const DefaultClientVersion = whatnot.DefaultClientVersion
 
 type Config struct {
 	// Categories to scan, as Whatnot livestream tag IDs.
@@ -20,15 +22,22 @@ type Config struct {
 
 	ClientVersion string
 
-	// SessionToken is an authenticated Whatnot web session. Optional: without
-	// it the scanner still detects giveaways, but cannot see prize details or
-	// exact entrant counts (those events are auth-gated).
+	// Cookie is a signed-in whatnot.com Cookie header. This is the durable
+	// credential: socket tokens are minted from it per connect because they
+	// expire in about five minutes.
+	Cookie string
+
+	// SessionToken is a pre-minted socket token. Superseded by Cookie and kept
+	// for one-shot diagnostics; it expires within minutes of being issued.
 	SessionToken string
 
 	TelegramToken  string
 	TelegramChatID int64
 
 	DBPath string
+
+	// StatePath persists rotated auth cookies between runs.
+	StatePath string
 
 	DiscoveryInterval time.Duration
 	WatchPoolSize     int
@@ -84,9 +93,11 @@ func ParseCategory(s string) (Category, error) {
 func Load() (*Config, error) {
 	c := &Config{
 		ClientVersion:     envStr("WHATNOT_CLIENT_VERSION", DefaultClientVersion),
+		Cookie:            os.Getenv("WHATNOT_COOKIE"),
 		SessionToken:      os.Getenv("WHATNOT_SESSION_TOKEN"),
 		TelegramToken:     os.Getenv("TELEGRAM_BOT_TOKEN"),
 		DBPath:            envStr("WHATNOT_DB", "whatnot.db"),
+		StatePath:         envStr("WHATNOT_STATE", "whatnot-session.json"),
 		DiscoveryInterval: envDur("WHATNOT_DISCOVERY_INTERVAL", 90*time.Second),
 		WatchPoolSize:     envInt("WHATNOT_WATCH_POOL", 150),
 		ChannelsPerSocket: envInt("WHATNOT_CHANNELS_PER_SOCKET", 50),
@@ -104,7 +115,7 @@ func Load() (*Config, error) {
 		c.TelegramChatID = id
 	}
 
-	raw := envStr("WHATNOT_CATEGORIES", "sports_cards")
+	raw := envStr("WHATNOT_CATEGORIES", "football_cards")
 	for _, part := range strings.Split(raw, ",") {
 		if part = strings.TrimSpace(part); part == "" {
 			continue

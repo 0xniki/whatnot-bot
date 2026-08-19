@@ -6,3 +6,5 @@
 *.db-wal
 frames.jsonl
 .env
+whatnot-session.json
+whatnot-session.json.tmp
