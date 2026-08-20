@@ -1,0 +1,58 @@
+[Unit]
+Description=Whatnot giveaway scanner
+Documentation=https://github.com/0xniki/whatnot-bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+Group=__USER__
+
+# The scanner reads .env from its working directory and writes both the SQLite
+# database and the rotated session state there. That state file holds the only
+# live refresh token, so this directory is the thing worth backing up.
+WorkingDirectory=__DIR__
+ExecStart=__BIN__
+
+# Whatnot closes sockets routinely and tokens are short-lived; a crash should
+# come straight back rather than wait for a human.
+Restart=always
+RestartSec=5s
+
+# Do not let a crash loop hammer the API: give up after 5 restarts in 5 minutes
+# so the failure is visible in systemctl status instead of hidden in the noise.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=whatnot-bot
+
+# Hardening. The scanner needs outbound HTTPS and one writable directory.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=__DIR__
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+# AF_UNIX and AF_NETLINK are kept so the Go resolver and journald
+# logging cannot be tripped up by the filter.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

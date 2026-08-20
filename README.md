@@ -176,6 +176,34 @@ anonymous — visible only as giveaway events stopping.
 
 All patches are marked `PATCH:` in `third_party/phx/`.
 
+## Deploying
+
+```bash
+./deploy/deploy.sh ec2-user@your-host
+```
+
+Cross-compiles a static binary for the host's architecture (CGO is off — the SQLite driver is
+pure Go), ships it with the probe, installs a systemd unit, and restarts the service. Nothing
+needs to be installed on the server beyond systemd; Go is only needed locally.
+
+State lives in `/var/lib/whatnot-bot`: `.env`, the SQLite database, and `whatnot-session.json`.
+That last file holds the only live refresh token, so it is what to back up.
+
+`.env` is uploaded on the first deploy, and thereafter only with `--env`. Session state is
+uploaded only when the host has none, because refreshing rotates the refresh token and
+overwriting a live remote copy with a stale local one signs the bot out; `--force-state` does it
+anyway. For the same reason, **only one instance may run at a time** — deploying and then
+starting the scanner locally will log the server out, and vice versa.
+
+```bash
+ssh HOST sudo journalctl -u whatnot-bot -f          # follow the log
+ssh HOST sudo systemctl status whatnot-bot          # health
+ssh HOST sudo -u whatnot whatnot-probe --duration 60s   # diagnose auth on the host
+```
+
+When the cookie eventually dies (signing out in the browser, a password change), re-copy it and
+redeploy with `--env --force-state`.
+
 ## Estimating the two unknowns
 
 Neither term in the EV formula is directly observable anonymously.
